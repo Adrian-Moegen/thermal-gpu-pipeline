@@ -1,0 +1,12 @@
+# Textdateien: Git normalisiert die Zeilenenden automatisch.
+* text=auto
+
+# Binärdateien: niemals Zeilenenden umwandeln.
+*.pgm binary
+*.png binary
+*.jpg binary
+*.tif binary
+*.tiff binary
+
+# Shell-Skripte brauchen LF, auch unter Windows (Git Bash).
+*.sh text eol=lf

@@ -1,0 +1,22 @@
+# Build-Ausgabe
+build/
+out/
+
+# Persönliche Einstellungen (maschinenspezifische Pfade)
+.vscode/settings.json
+CMakeUserPresets.json
+
+# Visual Studio
+.vs/
+
+# Python
+__pycache__/
+
+# Nsight-Berichte: groß und jederzeit neu erzeugbar. Screenshots und CSV kommen ins Repo.
+*.nsys-rep
+*.ncu-rep
+*.ncu-repz
+*.sqlite
+
+# Ergebnisbilder als PGM (neu erzeugbar mit "run"); die PNGs kommen ins Repo.
+results/images/*.pgm
