@@ -37,6 +37,7 @@ target_link_libraries(cpu_reference PUBLIC image_io)
 # --- GPU-Kernel ---
 add_library(gpu_kernels STATIC
     src/kernels_naive.cu
+    src/kernels_optimized.cu
 )
 target_include_directories(gpu_kernels PUBLIC src)
 # Statische CUDA-Laufzeit, passend zu CMakes Standard (CUDA_RUNTIME_LIBRARY=Static).

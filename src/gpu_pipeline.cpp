@@ -22,12 +22,17 @@ bool parseVariant(const std::string& text, Variant& v)
         v = Variant::Naive;
         return true;
     }
+    if (text == "optimized") {
+        v = Variant::Optimized;
+        return true;
+    }
     return false;
 }
 
 bool hasCudaDevice()
 {
-    // Ohne GPU oder ohne passenden Treiber liefert cudaGetDeviceCount einen Fehler zurück
+    // Ohne GPU oder ohne passenden Treiber liefert cudaGetDeviceCount einen Fehler
+    // (z. B. cudaErrorNoDevice). Das Programm stürzt dabei nicht ab.
     int count = 0;
     return cudaGetDeviceCount(&count) == cudaSuccess && count > 0;
 }
@@ -42,12 +47,14 @@ GpuPipeline::GpuPipeline(int width, int height, Variant variant)
       gaussWeights_(kGaussSize * kGaussSize),
       hostHist_(kHistBins)
 {
-    if (variant_ != Variant::Naive) {
-        std::fprintf(stderr, "Fehler: Variante '%s' gibt es erst mit der otimierten Variante\n", variantName(variant_));
-        std::exit(1);
-    }
     const auto w = gaussWeights2D();
     gaussWeights_.upload(w.data());
+
+    if (variant_ == Variant::Optimized) {
+        optimized::init();   // Gewichte in den __constant__-Speicher
+        // float-Zwischenpuffer, 4 Byte pro Pixel. Nur für diese Variante, bei 4K sind das 33 MB.
+        gaussTmp_ = DeviceBuffer<float>(numPixels());
+    }
 }
 
 void GpuPipeline::upload(const Image16& raw)
@@ -62,29 +69,46 @@ void GpuPipeline::upload(const Image16& raw)
 
 void GpuPipeline::gauss()
 {
-    naive::gauss5x5(raw_.get(), filtered_.get(), gaussWeights_.get(), width_, height_);
+    if (variant_ == Variant::Optimized)
+        optimized::gaussSeparable(raw_.get(), gaussTmp_.get(), filtered_.get(), width_, height_);
+    else
+        naive::gauss5x5(raw_.get(), filtered_.get(), gaussWeights_.get(), width_, height_);
 }
 
 void GpuPipeline::sobel()
 {
-    naive::sobel(filtered_.get(), edges_.get(), width_, height_);
+    if (variant_ == Variant::Optimized)
+        optimized::sobelTiled(filtered_.get(), edges_.get(), width_, height_);
+    else
+        naive::sobel(filtered_.get(), edges_.get(), width_, height_);
 }
 
 void GpuPipeline::histogram()
 {
-    naive::histogramGlobalAtomic(filtered_.get(), hist_.get(), static_cast<int>(numPixels()));
+    const int n = static_cast<int>(numPixels());
+    if (variant_ == Variant::Optimized)
+        optimized::histogramShared(filtered_.get(), hist_.get(), n);
+    else
+        naive::histogramGlobalAtomic(filtered_.get(), hist_.get(), n);
 }
 
 void GpuPipeline::computeLut()
 {
-    hist_.download(hostHist_.data());                                    
-    const std::vector<uint8_t> lut = buildLut(hostHist_, numPixels());   
-    lut_.upload(lut.data());                                             
+    // Die CDF hat nur 4096 Werte. Die laufende Summe ist auf der CPU trivial; auf der
+    // GPU bräuchte man dafür einen Scan-Algorithmus. Die Transfers sind winzig
+    // (16 KB herunter, 4 KB hinauf).
+    hist_.download(hostHist_.data());                                    // D2H, wartet auf den Kernel
+    const std::vector<uint8_t> lut = buildLut(hostHist_, numPixels());   // dieselbe Funktion wie die CPU-Pipeline
+    lut_.upload(lut.data());                                             // H2D
 }
 
 void GpuPipeline::applyLut()
 {
-    naive::applyLut(filtered_.get(), display_.get(), lut_.get(), static_cast<int>(numPixels()));
+    const int n = static_cast<int>(numPixels());
+    if (variant_ == Variant::Optimized)
+        optimized::applyLutShared(filtered_.get(), display_.get(), lut_.get(), n);
+    else
+        naive::applyLut(filtered_.get(), display_.get(), lut_.get(), n);
 }
 
 void GpuPipeline::download(Image16& edges, Image8& display)

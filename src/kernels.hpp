@@ -1,7 +1,7 @@
 #pragma once
 #include <cstdint>
 
-
+// namespace naive
 namespace naive {
 
 // Gauß 5x5
@@ -23,4 +23,20 @@ void histogramGlobalAtomic(const uint16_t* d_in, uint32_t* d_hist, int numPixels
 // LUT anwenden: d_out[i] = d_lut[d_in[i] >> kHistShift]. d_lut: kHistBins Bytes.
 void applyLut(const uint16_t* d_in, uint8_t* d_out, const uint8_t* d_lut, int numPixels);
 
-} // namespace naive
+}
+
+// namespace optimized
+
+namespace optimized {
+
+    void init();
+
+    void gaussSeparable(const uint16_t* d_in, float* d_tmp, uint16_t* d_out, int width, int height);
+
+    void sobelTiled(const uint16_t* d_in, uint16_t* d_out, int width, int height);
+
+    void histogramShared(const uint16_t* d_in, uint32_t* d_hist, int numPixels);
+
+    void applyLutShared(const uint16_t* d_in, uint8_t* d_out, const uint8_t* d_lut, int numPixels);
+
+}

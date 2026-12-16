@@ -1,4 +1,4 @@
-Datum:                 2026-12-07 12:06
+Datum:                 2026-12-15 19:29
 Build:                 Release
 GPU:                   NVIDIA GeForce RTX 2070 SUPER
 Compute Capability:    7.5
@@ -7,5 +7,5 @@ Speicher:              8191 MB, 256 Bit, 7001 MHz
 Speicherbandbreite:    448.1 GB/s (theoretisch)
 CUDA Treiber-API:      13.5
 CUDA Laufzeit:         13.5
-Messung:               GPU 3 Warmup + 20 Laeufe, CPU 1 Warmup + 20 Laeufe (je Stufe)
+Messung:               GPU 1000 ms hochtakten, dann 3 Warmup + 20 Laeufe, CPU 1 Warmup + 20 Laeufe (je Stufe)
 Hostspeicher:          pageable

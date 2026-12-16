@@ -129,12 +129,21 @@ Stats measureGpuHost(int warmup, int runs, Fn&& fn)
     });
 }
 
+// So lange laufen die Kernel vor der Messung jeder Variante, damit die GPU ihren vollen
+// Takt erreicht (siehe spinUpGpu).
+constexpr double kSpinUpMs = 1000.0;
+
+// Gemessene GPU-Varianten, in dieser Reihenfolge in Tabelle und CSV.
+constexpr Variant kVariants[]  = {Variant::Naive, Variant::Optimized};
+constexpr int     kNumVariants = 2;
+
 // Ergebnisse für eine Bildgröße. h2d und d2h gibt es nur auf der GPU.
+// gpu[v][stage]: v ist der Index in kVariants.
 struct SizeResult {
-    ImageSize           size;
-    double              coldMs = 0.0;   // erster GPU-Durchlauf, ohne Warmup
+    ImageSize            size;
+    double               coldMs[kNumVariants] = {};   // erster GPU-Durchlauf, ohne Warmup
     std::optional<Stats> cpu[NumStages];
-    std::optional<Stats> gpu[NumStages];
+    std::optional<Stats> gpu[kNumVariants][NumStages];
 };
 
 void benchCpu(const Image16& raw, int runs, SizeResult& r)
@@ -167,9 +176,26 @@ void benchCpu(const Image16& raw, int runs, SizeResult& r)
     });
 }
 
-void benchGpu(const Image16& raw, const BenchOptions& opt, SizeResult& r)
+// Die GPU hochtakten. Während der CPU-Messung ist sie mehrere Sekunden untätig und
+// wechselt in einen Stromsparzustand (RTX 2070 SUPER: P5, 765 MHz statt bis zu 2100 MHz).
+// Bis der Takt wieder oben ist, vergehen einige 100 ms. Die wenigen Warmup-Läufe je Stufe
+// reichen dafür nicht: Ohne diese Phase war die zuerst gemessene Variante bei identischen
+// Kerneln um bis zu 20 % langsamer.
+void spinUpGpu(GpuPipeline& pipe, double minMs)
 {
-    GpuPipeline pipe(raw.width, raw.height, Variant::Naive);   // cudaMalloc hier, nicht in der Messung
+    const auto t0 = Clock::now();
+    do {
+        pipe.gauss();
+        pipe.sobel();
+        pipe.histogram();
+        pipe.applyLut();
+        CUDA_CHECK(cudaDeviceSynchronize());   // sonst misst die Schleife nur das Einreihen
+    } while (msSince(t0) < minMs);
+}
+
+void benchGpu(const Image16& raw, const BenchOptions& opt, int v, SizeResult& r)
+{
+    GpuPipeline pipe(raw.width, raw.height, kVariants[v]);   // cudaMalloc hier, nicht in der Messung
     Image16     edges;
     Image8      display;
     GpuTimer    timer;
@@ -178,18 +204,21 @@ void benchGpu(const Image16& raw, const BenchOptions& opt, SizeResult& r)
     // Daten, sodass danach jede Stufe einzeln gemessen werden kann.
     const auto t0 = Clock::now();
     pipe.run(raw, edges, display);
-    r.coldMs = msSince(t0);
+    r.coldMs[v] = msSince(t0);
 
-    const int w = opt.warmup;
-    const int n = opt.runs;
-    r.gpu[H2D]       = measureGpuEvents(timer, w, n, [&] { pipe.upload(raw); });
-    r.gpu[Gauss]     = measureGpuEvents(timer, w, n, [&] { pipe.gauss(); });
-    r.gpu[Sobel]     = measureGpuEvents(timer, w, n, [&] { pipe.sobel(); });
-    r.gpu[Histogram] = measureGpuEvents(timer, w, n, [&] { pipe.histogram(); });   // inkl. cudaMemset
-    r.gpu[LutBuild]  = measureGpuHost(w, n, [&] { pipe.computeLut(); });
-    r.gpu[LutApply]  = measureGpuEvents(timer, w, n, [&] { pipe.applyLut(); });
-    r.gpu[D2H]       = measureGpuEvents(timer, w, n, [&] { pipe.download(edges, display); });
-    r.gpu[Total]     = measureGpuHost(w, n, [&] { pipe.run(raw, edges, display); });
+    spinUpGpu(pipe, kSpinUpMs);
+
+    const int w   = opt.warmup;
+    const int n   = opt.runs;
+    auto&     gpu = r.gpu[v];
+    gpu[H2D]       = measureGpuEvents(timer, w, n, [&] { pipe.upload(raw); });
+    gpu[Gauss]     = measureGpuEvents(timer, w, n, [&] { pipe.gauss(); });
+    gpu[Sobel]     = measureGpuEvents(timer, w, n, [&] { pipe.sobel(); });
+    gpu[Histogram] = measureGpuEvents(timer, w, n, [&] { pipe.histogram(); });   // inkl. cudaMemset
+    gpu[LutBuild]  = measureGpuHost(w, n, [&] { pipe.computeLut(); });
+    gpu[LutApply]  = measureGpuEvents(timer, w, n, [&] { pipe.applyLut(); });
+    gpu[D2H]       = measureGpuEvents(timer, w, n, [&] { pipe.download(edges, display); });
+    gpu[Total]     = measureGpuHost(w, n, [&] { pipe.run(raw, edges, display); });
 }
 
 // ---------------------------------------------------------------------------
@@ -201,26 +230,38 @@ double megapixels(const ImageSize& s) { return static_cast<double>(s.width) * s.
 void printTable(const SizeResult& r)
 {
     const size_t n = static_cast<size_t>(r.size.width) * r.size.height;
-    std::printf("%dx%d (%.2f MP), erster GPU-Durchlauf (kalt): %.2f ms\n",
-                r.size.width, r.size.height, megapixels(r.size), r.coldMs);
-    std::printf("  %-10s %11s %14s %9s %11s\n", "Stufe", "CPU [ms]", "GPU naiv [ms]", "CPU/GPU", "GPU [GB/s]");
+    std::printf("%dx%d (%.2f MP), erster GPU-Durchlauf (kalt): naiv %.2f ms, optimiert %.2f ms\n",
+                r.size.width, r.size.height, megapixels(r.size), r.coldMs[0], r.coldMs[1]);
+    std::printf("  %-10s %11s %11s %11s %9s %9s %10s\n",
+                "Stufe", "CPU [ms]", "naiv [ms]", "opt [ms]", "CPU/opt", "naiv/opt", "opt [GB/s]");
 
     for (int i = 0; i < NumStages; ++i) {
         const auto& cpu   = r.cpu[i];
-        const auto& gpu   = r.gpu[i];
+        const auto& naive = r.gpu[0][i];
+        const auto& opt   = r.gpu[1][i];
         const double bytes = minBytes(static_cast<Stage>(i), n);
 
-        char cpuText[32] = "-", gpuText[32] = "-", ratioText[32] = "-", gbpsText[32] = "-";
-        if (cpu)
-            std::snprintf(cpuText, sizeof cpuText, "%.4f", cpu->median);
-        if (gpu)
-            std::snprintf(gpuText, sizeof gpuText, "%.4f", gpu->median);
-        if (cpu && gpu)
-            std::snprintf(ratioText, sizeof ratioText, "%.1fx", cpu->median / gpu->median);
-        if (gpu && bytes > 0)
-            std::snprintf(gbpsText, sizeof gbpsText, "%.2f", gbps(bytes, gpu->median));
+        auto ms = [](const std::optional<Stats>& s, char* buf, size_t size) {
+            if (s)
+                std::snprintf(buf, size, "%.4f", s->median);
+        };
+        auto ratio = [](const std::optional<Stats>& a, const std::optional<Stats>& b, char* buf, size_t size) {
+            if (a && b)
+                std::snprintf(buf, size, "%.2fx", a->median / b->median);
+        };
 
-        std::printf("  %-10s %11s %14s %9s %11s\n", kStageNames[i], cpuText, gpuText, ratioText, gbpsText);
+        char cpuText[32] = "-", naiveText[32] = "-", optText[32] = "-";
+        char cpuRatio[32] = "-", naiveRatio[32] = "-", gbpsText[32] = "-";
+        ms(cpu, cpuText, sizeof cpuText);
+        ms(naive, naiveText, sizeof naiveText);
+        ms(opt, optText, sizeof optText);
+        ratio(cpu, opt, cpuRatio, sizeof cpuRatio);
+        ratio(naive, opt, naiveRatio, sizeof naiveRatio);   // > 1: optimiert ist schneller
+        if (opt && bytes > 0)
+            std::snprintf(gbpsText, sizeof gbpsText, "%.2f", gbps(bytes, opt->median));
+
+        std::printf("  %-10s %11s %11s %11s %9s %9s %10s\n",
+                    kStageNames[i], cpuText, naiveText, optText, cpuRatio, naiveRatio, gbpsText);
     }
     std::printf("\n");
 }
@@ -233,7 +274,7 @@ void createParentDirectory(const std::filesystem::path& file)
     }
 }
 
-bool writeCsv(const std::filesystem::path& path, const std::vector<SizeResult>& results, Variant variant)
+bool writeCsv(const std::filesystem::path& path, const std::vector<SizeResult>& results)
 {
     createParentDirectory(path);
     std::ofstream out(path);
@@ -260,8 +301,9 @@ bool writeCsv(const std::filesystem::path& path, const std::vector<SizeResult>& 
         for (int i = 0; i < NumStages; ++i) {
             if (r.cpu[i])
                 writeRow(r, i, "cpu", "-", *r.cpu[i]);
-            if (r.gpu[i])
-                writeRow(r, i, variantName(variant), "pageable", *r.gpu[i]);
+            for (int v = 0; v < kNumVariants; ++v)
+                if (r.gpu[v][i])
+                    writeRow(r, i, variantName(kVariants[v]), "pageable", *r.gpu[v][i]);   // "pinned" folgt evtl. in Task 3
         }
     }
     return static_cast<bool>(out);
@@ -339,8 +381,9 @@ bool writeSystemInfo(const std::filesystem::path& path, const BenchOptions& opt)
     put("Speicherbandbreite:", buf);
     put("CUDA Treiber-API:", versionText(driverVersion));
     put("CUDA Laufzeit:", versionText(runtimeVersion));
-    std::snprintf(buf, sizeof buf, "GPU %d Warmup + %d Laeufe, CPU 1 Warmup + %d Laeufe (je Stufe)",
-                  opt.warmup, opt.runs, opt.cpuRuns);
+    std::snprintf(buf, sizeof buf, "GPU %.0f ms hochtakten, dann %d Warmup + %d Laeufe, "
+                  "CPU 1 Warmup + %d Laeufe (je Stufe)",
+                  kSpinUpMs, opt.warmup, opt.runs, opt.cpuRuns);
     put("Messung:", buf);
     put("Hostspeicher:", "pageable");
     return static_cast<bool>(out);
@@ -367,7 +410,6 @@ int runBench(const BenchOptions& opt)
     std::printf("GPU: %d Warmup + %d Laeufe je Stufe, CPU: 1 Warmup + %d Laeufe je Stufe\n\n",
                 opt.warmup, opt.runs, opt.cpuRuns);
 
-    const Variant variant = Variant::Naive;
     std::vector<SizeResult> results;
     for (const ImageSize& s : opt.sizes) {
         std::printf("Messe %dx%d ...\n", s.width, s.height);
@@ -377,14 +419,15 @@ int runBench(const BenchOptions& opt)
         r.size = s;
         const Image16 raw = makeTestImage(s.width, s.height);
         benchCpu(raw, opt.cpuRuns, r);
-        benchGpu(raw, opt, r);
+        for (int v = 0; v < kNumVariants; ++v)
+            benchGpu(raw, opt, v, r);
         printTable(r);
         results.push_back(r);
     }
 
     const std::filesystem::path csvPath = opt.outCsv;
     const std::filesystem::path sysPath = csvPath.parent_path() / "system.txt";
-    if (!writeCsv(csvPath, results, variant)) {
+    if (!writeCsv(csvPath, results)) {
         std::fprintf(stderr, "Fehler: konnte %s nicht schreiben\n", csvPath.string().c_str());
         return 1;
     }

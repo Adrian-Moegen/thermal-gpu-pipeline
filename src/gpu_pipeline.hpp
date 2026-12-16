@@ -7,12 +7,14 @@
 #include "device_buffer.hpp"
 #include "image_io.hpp"
 
-// Welche GPU-Kernel die Pipeline nutzt.
+// Welche GPU-Kernel die Pipeline nutzt. Optimized nimmt für jede Stufe die optimierte
+// Version, sobald es sie gibt, sonst die naive (Task 3 wird Schritt für Schritt umgesetzt).
 enum class Variant { Naive, Optimized };
 
-// "naive" / "optimized (fuer spaeter)"
+// "naive" / "optimized"
 const char* variantName(Variant v);
 
+// Text -> Variant. false bei unbekanntem Namen.
 bool parseVariant(const std::string& text, Variant& v);
 
 // true, wenn mindestens eine CUDA-fähige GPU gefunden wird.
@@ -23,7 +25,9 @@ bool hasCudaDevice();
 //   upload -> gauss -+-> sobel ---------------------------> download (edges)
 //                    |
 //                    +-> histogram -> computeLut -> applyLut -> download (display)
-
+//
+// Alle Puffer werden im Konstruktor einmal angelegt. So taucht cudaMalloc in keiner
+// Messung auf, und run, bench, profile und verify nutzen denselben Ablauf.
 class GpuPipeline {
 public:
     GpuPipeline(int width, int height, Variant variant);
@@ -55,7 +59,8 @@ private:
     DeviceBuffer<uint16_t> raw_, filtered_, edges_;
     DeviceBuffer<uint32_t> hist_;
     DeviceBuffer<uint8_t>  lut_, display_;
-    DeviceBuffer<float>    gaussWeights_;
+    DeviceBuffer<float>    gaussWeights_;   // naiv: 25 Gewichte im Global Memory
+    DeviceBuffer<float>    gaussTmp_;       // optimiert: Zwischenergebnis des separierbaren Gauß
 
     std::vector<uint32_t> hostHist_;   // Histogramm auf der CPU, ebenfalls nur einmal angelegt
 };

@@ -185,7 +185,36 @@ bool checkGaussNaive(int width, int height, const DeviceBuffer<float>& weights)
     return reportCompare("Gauss naiv", width, height, compareImages(ref, gpu), 1);
 }
 
-bool checkSobelNaive(int width, int height)
+// Setzt voraus, dass optimized::init() gelaufen ist (Gewichte im __constant__-Speicher).
+bool checkGaussSeparable(int width, int height)
+{
+    const Image16 img = makeTestImage(width, height);
+    const Image16 ref = cpuGauss5x5(img);
+
+    DeviceBuffer<uint16_t> dIn(img.data.size());
+    DeviceBuffer<float>    dTmp(img.data.size());
+    DeviceBuffer<uint16_t> dOut(img.data.size());
+    dIn.upload(img.data.data());
+
+    optimized::gaussSeparable(dIn.get(), dTmp.get(), dOut.get(), width, height);
+    const Image16 gpu = downloadImage<Image16>(dOut, width, height);
+
+    // Toleranz 1 wie beim naiven Gauß. Auch hier ist jedes Produkt und jede Zwischen-
+    // summe exakt als float darstellbar (Begründung in kernels_optimized.cu), erwartet
+    // ist also 0, obwohl die Summationsreihenfolge eine andere ist als auf der CPU.
+    return reportCompare("Gauss separierbar", width, height, compareImages(ref, gpu), 1);
+}
+
+// Startet den Sobel-Kernel der gewählten Variante.
+void runSobel(Variant variant, const uint16_t* d_in, uint16_t* d_out, int width, int height)
+{
+    if (variant == Variant::Optimized)
+        optimized::sobelTiled(d_in, d_out, width, height);
+    else
+        naive::sobel(d_in, d_out, width, height);
+}
+
+bool checkSobel(int width, int height, Variant variant)
 {
     const Image16 in  = makeFilteredTestImage(width, height);
     const Image16 ref = cpuSobel(in);
@@ -194,32 +223,38 @@ bool checkSobelNaive(int width, int height)
     DeviceBuffer<uint16_t> dOut(in.data.size());
     dIn.upload(in.data.data());
 
-    naive::sobel(dIn.get(), dOut.get(), width, height);
+    runSobel(variant, dIn.get(), dOut.get(), width, height);
     const Image16 gpu = downloadImage<Image16>(dOut, width, height);
 
     // Toleranz 1: gx und gy sind ganzzahlig und damit exakt. Danach kann die GPU
     // fx * fx + fy * fy als FMA rechnen (einmal runden statt zweimal). Ein anderes
     // letztes Bit vor sqrtf kann an der Grenze x,5 die Rundung kippen.
-    return reportCompare("Sobel naiv", width, height, compareImages(ref, gpu), 1);
+    const char* name = variant == Variant::Optimized ? "Sobel Kachel" : "Sobel naiv";
+    return reportCompare(name, width, height, compareImages(ref, gpu), 1);
 }
 
-bool checkVerticalEdgeGpu()
+// Die Kante liegt genau an einer Blockgrenze (x = 16): Die Spalten 15 und 16 gehören zu
+// verschiedenen Blöcken. Bei der Kachel kommt der Nachbar also aus dem geladenen Rand.
+bool checkVerticalEdgeGpu(Variant variant)
 {
-    const int     width = 16, height = 8, edgeX = 8;
+    const int     width = 48, height = 40, edgeX = 16;
     const Image16 img   = makeVerticalEdge(width, height, edgeX, 0, 40000);
 
     DeviceBuffer<uint16_t> dIn(img.data.size());
     DeviceBuffer<uint16_t> dOut(img.data.size());
     dIn.upload(img.data.data());
 
-    naive::sobel(dIn.get(), dOut.get(), width, height);
+    runSobel(variant, dIn.get(), dOut.get(), width, height);
     const Image16 gpu = downloadImage<Image16>(dOut, width, height);
 
-    return reportCheck("senkrechte Kante (GPU): Sobel nur an der Kante, Wert 20000",
-                       isVerticalEdgeSobel(gpu, edgeX));
+    const char* name = variant == Variant::Optimized
+                           ? "senkrechte Kante (GPU, Kachel): Sobel nur an der Kante, 20000"
+                           : "senkrechte Kante (GPU, naiv): Sobel nur an der Kante, 20000";
+    return reportCheck(name, isVerticalEdgeSobel(gpu, edgeX));
 }
 
-bool checkHistogramAtomic(int width, int height)
+// Setzt bei Variant::Optimized voraus, dass optimized::init() gelaufen ist (Gridgröße).
+bool checkHistogram(int width, int height, Variant variant)
 {
     const Image16 in  = makeFilteredTestImage(width, height);
     const size_t  n   = in.data.size();
@@ -229,7 +264,10 @@ bool checkHistogramAtomic(int width, int height)
     DeviceBuffer<uint32_t> dHist(kHistBins);
     dIn.upload(in.data.data());
 
-    naive::histogramGlobalAtomic(dIn.get(), dHist.get(), static_cast<int>(n));
+    if (variant == Variant::Optimized)
+        optimized::histogramShared(dIn.get(), dHist.get(), static_cast<int>(n));
+    else
+        naive::histogramGlobalAtomic(dIn.get(), dHist.get(), static_cast<int>(n));
     const auto gpu = downloadHistogram(dHist);
 
     // Zählen ist ganzzahlig: Hier gibt es keine Rundung, also muss jeder Bin exakt stimmen.
@@ -244,13 +282,17 @@ bool checkHistogramAtomic(int width, int height)
     const size_t sum = std::accumulate(gpu.begin(), gpu.end(), size_t{0});
     const bool   ok  = diffBins == 0 && sum == n;
 
+    const char* name = variant == Variant::Optimized ? "Histogramm privat" : "Histogramm atomic";
     std::printf("[verify] %-17s %5dx%-5d  max diff %ld   abweichend %d Bins, Summe %s  %s\n",
-                "Histogramm atomic", width, height, maxDiff, diffBins,
+                name, width, height, maxDiff, diffBins,
                 sum == n ? "= N" : "!= N", ok ? "OK" : "FEHLER");
     return ok;
 }
 
-bool checkApplyLutNaive(int width, int height)
+// Setzt bei Variant::Optimized voraus, dass optimized::init() gelaufen ist (Gridgröße).
+// Die Testgrößen decken den Rest der 4er-Gruppen ab: 1001x777 = 777.777 Pixel (Rest 1),
+// 7x5 = 35 Pixel (Rest 3).
+bool checkApplyLut(int width, int height, Variant variant)
 {
     const Image16 in  = makeFilteredTestImage(width, height);
     const size_t  n   = in.data.size();
@@ -263,11 +305,15 @@ bool checkApplyLutNaive(int width, int height)
     dIn.upload(in.data.data());
     dLut.upload(lut.data());
 
-    naive::applyLut(dIn.get(), dOut.get(), dLut.get(), static_cast<int>(n));
+    if (variant == Variant::Optimized)
+        optimized::applyLutShared(dIn.get(), dOut.get(), dLut.get(), static_cast<int>(n));
+    else
+        naive::applyLut(dIn.get(), dOut.get(), dLut.get(), static_cast<int>(n));
     const Image8 gpu = downloadImage<Image8>(dOut, width, height);
 
     // Reines Nachschlagen in einer Tabelle, keine Rechnung: Toleranz 0.
-    return reportCompare("LUT naiv", width, height, compareImages(ref, gpu), 0);
+    const char* name = variant == Variant::Optimized ? "LUT shared" : "LUT naiv";
+    return reportCompare(name, width, height, compareImages(ref, gpu), 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -310,7 +356,7 @@ void infoHistogramRacy(int width, int height)
 // keine harte Grenze: +-1 im Gauß kann einen Pixel in den Nachbar-Bin schieben, und
 // dann ändert sich sein Anzeigewert um mehrere Stufen. Die harten Prüfungen sind die
 // Tests der einzelnen Stufen oben.
-void infoEndToEnd(int width, int height)
+void infoEndToEnd(int width, int height, Variant variant)
 {
     const Image16 raw = makeTestImage(width, height);
 
@@ -318,17 +364,17 @@ void infoEndToEnd(int width, int height)
     const Image16 edgesCpu   = cpuSobel(filtered);
     const Image8  displayCpu = cpuEqualize(filtered);
 
-    GpuPipeline pipe(width, height, Variant::Naive);
+    GpuPipeline pipe(width, height, variant);
     Image16     edgesGpu;
     Image8      displayGpu;
     pipe.run(raw, edgesGpu, displayGpu);
 
     const CompareResult e = compareImages(edgesCpu, edgesGpu);
     const CompareResult d = compareImages(displayCpu, displayGpu);
-    std::printf("[info]   Kantenbild   %5dx%-5d  max diff %d   abweichend %zu (%.3f %%)\n",
-                width, height, e.maxDiff, e.numDiff, e.percentDiff());
-    std::printf("[info]   Anzeigebild  %5dx%-5d  max diff %d   abweichend %zu (%.3f %%)\n",
-                width, height, d.maxDiff, d.numDiff, d.percentDiff());
+    std::printf("[info]   %-9s Kantenbild   %5dx%-5d  max diff %d   abweichend %zu (%.3f %%)\n",
+                variantName(variant), width, height, e.maxDiff, e.numDiff, e.percentDiff());
+    std::printf("[info]   %-9s Anzeigebild  %5dx%-5d  max diff %d   abweichend %zu (%.3f %%)\n",
+                variantName(variant), width, height, d.maxDiff, d.numDiff, d.percentDiff());
 }
 
 } // namespace
@@ -354,10 +400,12 @@ int runVerify()
     std::printf("Toleranz: Gauss und Sobel 1 Graustufe, Histogramm und LUT exakt.\n");
     std::printf("Sobel, Histogramm und LUT bekommen das Gauss-Ergebnis der CPU als Eingabe.\n");
 
-    // Gauß-Gewichte einmal auf die GPU laden, gilt für alle Testgrößen.
+    // Gauß-Gewichte einmal auf die GPU laden, gilt für alle Testgrößen:
+    // naiv in einen normalen Puffer, optimiert in den __constant__-Speicher.
     const auto weights = gaussWeights2D();
     DeviceBuffer<float> dWeights(weights.size());
     dWeights.upload(weights.data());
+    optimized::init();
 
     // 640x512: Normalfall. 1001x777: kein Vielfaches der Blockgröße (Rand-Threads).
     // 7x5: kleiner als ein Block, fast nur Rand (Clamping).
@@ -365,18 +413,28 @@ int runVerify()
     for (const auto& s : sizes)
         ok = checkGaussNaive(s[0], s[1], dWeights) && ok;
     for (const auto& s : sizes)
-        ok = checkSobelNaive(s[0], s[1]) && ok;
-    ok = checkVerticalEdgeGpu() && ok;
+        ok = checkGaussSeparable(s[0], s[1]) && ok;
     for (const auto& s : sizes)
-        ok = checkHistogramAtomic(s[0], s[1]) && ok;
+        ok = checkSobel(s[0], s[1], Variant::Naive) && ok;
     for (const auto& s : sizes)
-        ok = checkApplyLutNaive(s[0], s[1]) && ok;
+        ok = checkSobel(s[0], s[1], Variant::Optimized) && ok;
+    ok = checkVerticalEdgeGpu(Variant::Naive)     && ok;
+    ok = checkVerticalEdgeGpu(Variant::Optimized) && ok;
+    for (const auto& s : sizes)
+        ok = checkHistogram(s[0], s[1], Variant::Naive) && ok;
+    for (const auto& s : sizes)
+        ok = checkHistogram(s[0], s[1], Variant::Optimized) && ok;
+    for (const auto& s : sizes)
+        ok = checkApplyLut(s[0], s[1], Variant::Naive) && ok;
+    for (const auto& s : sizes)
+        ok = checkApplyLut(s[0], s[1], Variant::Optimized) && ok;
 
     std::printf("\n");
     infoHistogramRacy(640, 512);
 
     std::printf("\nEnd-to-End: GPU-Pipeline gegen CPU-Pipeline (nur Statistik, keine harte Grenze)\n");
-    infoEndToEnd(640, 512);
+    infoEndToEnd(640, 512, Variant::Naive);
+    infoEndToEnd(640, 512, Variant::Optimized);
 
     std::printf("\nErgebnis: %s\n", ok ? "alle Tests bestanden" : "FEHLER gefunden");
     return ok ? 0 : 1;

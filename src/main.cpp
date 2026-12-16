@@ -23,13 +23,14 @@ void printUsage()
         "      Testbild erzeugen (Standard 640x512)\n"
         "  thermal_pipeline verify\n"
         "      CPU-Referenz und GPU-Kernel pruefen\n"
-        "  thermal_pipeline run <in.pgm> [--out results/images] [--variant naive]\n"
+        "  thermal_pipeline run <in.pgm> [--out results/images] [--variant naive|optimized]\n"
         "      Kanten- und Anzeigebild auf CPU und GPU berechnen und als PGM schreiben\n"
         "  thermal_pipeline bench [--out results/benchmark.csv] [--runs 20] [--warmup 3]\n"
         "                         [--cpu-runs 20] [--sizes 640x512,1280x1024,1920x1080,3840x2160]\n"
-        "      Laufzeiten von CPU und GPU messen, Ergebnis als CSV\n"
-        "  thermal_pipeline profile [--size 3840x2160] [--variant naive]\n"
-        "      GPU-Pipeline genau einmal ausfuehren (fuer Nsight Systems / Nsight Compute)\n");
+        "      Laufzeiten von CPU und GPU (naiv und optimiert) messen, Ergebnis als CSV\n"
+        "  thermal_pipeline profile [--size 3840x2160] [--variant naive|optimized|all]\n"
+        "      GPU-Pipeline genau einmal ausfuehren (fuer Nsight Systems / Nsight Compute),\n"
+        "      bei 'all' je einmal naiv und optimiert\n");
 }
 
 // "640x512" -> width = 640, height = 512
@@ -140,7 +141,7 @@ int cmdGenerate(int argc, char** argv)
 }
 
 
-// run <in.pgm> [--out DIR] [--variant naive]: ein Bild durch CPU- und GPU-Pipeline
+// run <in.pgm> [--out DIR] [--variant naive|optimized]: ein Bild durch CPU- und GPU-Pipeline
 // schicken und alle vier Ausgaben schreiben.
 int cmdRun(int argc, char** argv)
 {
@@ -154,7 +155,7 @@ int cmdRun(int argc, char** argv)
             outDir = argv[++i];
         } else if (arg == "--variant" && i + 1 < argc) {
             if (!parseVariant(argv[++i], variant))
-                return argumentError("unbekannte Variante (verfuegbar: naive)", argv[i]);
+                return argumentError("unbekannte Variante (verfuegbar: naive, optimized)", argv[i]);
         } else if (inPath.empty() && arg.rfind("--", 0) != 0) {
             inPath = arg;
         } else {
@@ -255,12 +256,12 @@ int cmdBench(int argc, char** argv)
     return runBench(opt);
 }
 
-
-// profile [--size BxH] [--variant naive]
+// profile [--size BxH] [--variant naive|optimized|all]
 int cmdProfile(int argc, char** argv)
 {
     int     width = 3840, height = 2160;
     Variant variant = Variant::Naive;
+    bool    all     = false;   // beide Varianten nacheinander, z. B. für einen Vergleich in Nsight Compute
 
     for (int i = 0; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -268,15 +269,22 @@ int cmdProfile(int argc, char** argv)
             if (!parseSize(argv[++i], width, height))
                 return argumentError("ungueltige Groesse, erwartet z. B. 3840x2160:", argv[i]);
         } else if (arg == "--variant" && i + 1 < argc) {
-            if (!parseVariant(argv[++i], variant))
-                return argumentError("unbekannte Variante (verfuegbar: naive)", argv[i]);
+            const std::string value = argv[++i];
+            if (value == "all")
+                all = true;
+            else if (!parseVariant(value, variant))
+                return argumentError("unbekannte Variante (verfuegbar: naive, optimized, all)", value);
         } else {
             return argumentError("unbekanntes Argument", arg);
         }
     }
     if (!requireGpu())
         return 2;
-    return runProfile(width, height, variant);
+    if (!all)
+        return runProfile(width, height, variant);
+
+    const int rc = runProfile(width, height, Variant::Naive);
+    return rc != 0 ? rc : runProfile(width, height, Variant::Optimized);
 }
 
 } // namespace
